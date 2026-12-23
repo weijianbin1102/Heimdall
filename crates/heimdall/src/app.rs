@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
 const TIMER_CARET: usize = 2;
+const TIMER_FOCUS_RETRY: usize = 3;
 const HOTKEY_ID: i32 = 1;
 
 // Layout, in DIPs.
@@ -216,6 +217,7 @@ pub struct App {
     theme: Theme,
     hotkey_registered: bool,
     hotkey_wanted: bool,
+    focus_retry_from: Option<HWND>,
     pub visible: bool,
     scale: f32,
     win: (i32, i32, u32, u32),
@@ -328,6 +330,7 @@ impl App {
             theme,
             hotkey_registered: false,
             hotkey_wanted: true,
+            focus_retry_from: None,
             visible: false,
             scale: 1.0,
             win: (0, 0, 0, 0),
@@ -473,13 +476,18 @@ impl App {
 
     /// Foreground window changed: release the hotkey in games and passthrough apps.
     pub fn on_foreground(&mut self, fg: HWND) {
+        // WinEvent callbacks are queued. An older notification may arrive after we activate.
+        if fg != unsafe { GetForegroundWindow() } {
+            return;
+        }
         if fg == self.hwnd {
+            if self.clear_focus_retry().is_some() {
+                self.focus_search();
+            }
             return;
         }
         if self.visible {
-            // Another window came forward without us ever being active (Windows
-            // refused us the focus): close as if we had lost it.
-            if !self.dragging {
+            if !self.dragging && self.focus_retry_from != Some(fg) {
                 self.hide();
             }
             return;
@@ -494,15 +502,20 @@ impl App {
 
     // ---- show / hide -------------------------------------------------------
 
-    pub fn toggle(&mut self) {
+    fn toggle(&mut self, from_key_hook: bool) {
         if self.visible {
             self.hide();
         } else {
-            self.show();
+            self.show_window(from_key_hook);
         }
     }
 
     pub fn show(&mut self) {
+        self.show_window(false);
+    }
+
+    fn show_window(&mut self, from_key_hook: bool) {
+        let previous_foreground = unsafe { GetForegroundWindow() };
         self.cancel_composition();
         if let Some(cfg) = self.loader.poll() {
             let hotkey_changed = cfg.hotkey != self.cfg.hotkey;
@@ -574,11 +587,17 @@ impl App {
         self.visible = true;
         unsafe {
             ShowWindow(self.hwnd, SW_SHOW).ok().ok();
-            SetForegroundWindow(self.hwnd).ok().ok();
-            windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd)).ok();
             SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
         }
-        self.position_ime(1);
+        if !self.focus_search() && from_key_hook && unsafe { GetForegroundWindow() } == previous_foreground {
+            // A hook notification doesn't grant foreground access like WM_HOTKEY.
+            // An empty mouse input requests activation without moving or clicking.
+            let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT::default() } };
+            unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+            if !self.focus_search() && unsafe { SetTimer(Some(self.hwnd), TIMER_FOCUS_RETRY, 30, None) } != 0 {
+                self.focus_retry_from = Some(previous_foreground);
+            }
+        }
         self.caret_on = true;
         if self.apps_at.is_none_or(|t| t.elapsed().as_secs() > 600) {
             self.apps_at = Some(Instant::now());
@@ -593,11 +612,34 @@ impl App {
         self.kick();
     }
 
+    fn focus_search(&self) -> bool {
+        unsafe {
+            if GetForegroundWindow() != self.hwnd {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+            if GetForegroundWindow() != self.hwnd {
+                return false;
+            }
+            if GetFocus() != self.hwnd {
+                SetFocus(Some(self.hwnd)).ok();
+            }
+        }
+        self.position_ime(1);
+        unsafe { GetFocus() == self.hwnd }
+    }
+
+    fn clear_focus_retry(&mut self) -> Option<HWND> {
+        let previous = self.focus_retry_from.take()?;
+        unsafe { KillTimer(Some(self.hwnd), TIMER_FOCUS_RETRY) }.ok();
+        Some(previous)
+    }
+
     pub fn hide(&mut self) {
         if !self.visible {
             return;
         }
         self.visible = false;
+        self.clear_focus_retry();
         self.cancel_composition();
         self.high_surrogate = None;
         self.eat_char = false;
@@ -1339,7 +1381,7 @@ impl App {
     fn win_tapped(&mut self, gesture: u32) {
         if !self.recording {
             if self.hotkey_registered && gesture == config::hook_gesture(&self.cfg.hotkey) {
-                self.toggle();
+                self.toggle(true);
             }
             return;
         }
@@ -2335,7 +2377,7 @@ impl App {
 
     fn dispatch(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
-            WM_HOTKEY => self.toggle(),
+            WM_HOTKEY => self.toggle(false),
             crate::winkey::WM_APP_WINKEY => self.win_tapped(wp.0 as u32),
             WM_KEYDOWN | WM_SYSKEYDOWN if self.recording => self.record_key(wp.0 as u16),
             // No window menu and no beep for Alt+letter.
@@ -2420,6 +2462,14 @@ impl App {
             WM_TIMER if wp.0 == TIMER_CARET => {
                 self.caret_on = !self.caret_on;
                 self.kick();
+            }
+            WM_TIMER if wp.0 == TIMER_FOCUS_RETRY => {
+                if let Some(previous) = self.clear_focus_retry() {
+                    let foreground = unsafe { GetForegroundWindow() };
+                    if foreground == previous || foreground == self.hwnd {
+                        self.focus_search();
+                    }
+                }
             }
             WM_MOUSEMOVE => self.mouse_move(lp, wp.0),
             WM_LBUTTONDOWN => self.mouse_down(lp),
