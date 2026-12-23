@@ -494,9 +494,9 @@ pub fn settings(q: &str, cfg: &Config, recording: bool, notice: Option<&str>, ha
         c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
     };
     let hotkey_sub = match (recording, notice) {
-        (true, _) => "Press the new shortcut now. Esc cancels.".to_string(),
+        (true, _) => "Press a shortcut or tap Alt / Ctrl twice. Esc cancels.".to_string(),
         (false, Some(n)) => n.to_string(),
-        (false, None) => "The shortcut that opens Heimdall. Press Win alone to replace the Start menu, or Ctrl twice".to_string(),
+        (false, None) => "Open Heimdall with a shortcut, Win alone, or two taps of Alt or Ctrl".to_string(),
     };
     let hotkey_value = if recording { "\u{2026}".to_string() } else { cfg.hotkey.clone() };
     let rows: Vec<(&str, String, char, Setting, String)> = vec![

@@ -1226,9 +1226,8 @@ impl App {
                 self.notice = None;
                 // Unregister so pressing the current hotkey arrives here as keys.
                 self.set_hotkey(false);
-                // Win on its own never arrives as a key, and Ctrl twice isn't
-                // a shortcut: the hook reports both.
-                crate::winkey::set(self.hwnd, crate::winkey::WIN | crate::winkey::CTRL);
+                // Bare modifier gestures are reported by the keyboard hook.
+                crate::winkey::set(self.hwnd, crate::winkey::WIN | crate::winkey::CTRL | crate::winkey::ALT);
             }
             Setting::Autostart => {
                 c.start_with_windows = !c.start_with_windows;
@@ -1279,18 +1278,7 @@ impl App {
             self.notice = None;
             self.set_hotkey(true);
         } else if let Some(name) = config::hotkey_name(mods, vk as u32) {
-            self.recording = false;
-            let old = std::mem::replace(&mut self.cfg.hotkey, name.clone());
-            self.set_hotkey(true);
-            if self.hotkey_registered {
-                self.notice = None;
-                self.save_config();
-                self.sync_tray();
-            } else {
-                self.cfg.hotkey = old;
-                self.set_hotkey(true);
-                self.notice = Some(format!("{name} is already used by another app. Press Enter to try another."));
-            }
+            self.apply_hotkey(name);
         } else {
             self.notice = Some("Add Ctrl, Alt, Shift or Win to that key.".into());
         }
@@ -1298,23 +1286,32 @@ impl App {
         self.select_key(key);
     }
 
-    /// Win was tapped on its own or Ctrl pressed twice: the hotkey, or a new
-    /// hotkey being recorded.
+    fn apply_hotkey(&mut self, name: String) {
+        self.recording = false;
+        let old = std::mem::replace(&mut self.cfg.hotkey, name.clone());
+        self.set_hotkey(true);
+        if self.hotkey_registered {
+            self.notice = None;
+            self.save_config();
+            self.sync_tray();
+        } else {
+            self.cfg.hotkey = old;
+            self.set_hotkey(true);
+            self.notice = Some(format!("{name} couldn't be registered. Press Enter to try another."));
+        }
+    }
+
+    /// The hook recognised a bare modifier gesture.
     fn win_tapped(&mut self, gesture: u32) {
         if !self.recording {
-            // While recording both are watched; afterwards only the chosen one.
-            if gesture & config::hook_gesture(&self.cfg.hotkey) != 0 {
+            if self.hotkey_registered && gesture == config::hook_gesture(&self.cfg.hotkey) {
                 self.toggle();
             }
             return;
         }
+        let Some(name) = config::gesture_name(gesture) else { return };
         let key = self.items.get(self.sel).map(|i| i.key.clone());
-        self.recording = false;
-        self.notice = None;
-        self.cfg.hotkey = if gesture == crate::winkey::CTRL { "Double Ctrl" } else { "Win" }.into();
-        self.set_hotkey(true);
-        self.save_config();
-        self.sync_tray();
+        self.apply_hotkey(name.into());
         self.refresh();
         self.select_key(key);
     }
