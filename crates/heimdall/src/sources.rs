@@ -507,10 +507,8 @@ pub fn settings(q: &str, cfg: &Config, recording: bool, notice: Option<&str>, ha
     };
     let hotkey_value = if recording {
         "…"
-    } else if crate::config::is_double_ctrl(&cfg.hotkey) {
-        tr(DoubleCtrl)
     } else {
-        &cfg.hotkey
+        cfg.language.hotkey_name(&cfg.hotkey)
     };
     let rows = [
         (Hotkey, hotkey_sub, G_KEYBOARD, S::Hotkey, hotkey_value.into()),

@@ -29,6 +29,14 @@ impl Locale {
     pub fn format(self, message: Text, value: &str) -> String {
         self.text(message).replacen("{}", value, 1)
     }
+
+    pub fn hotkey_name(self, name: &str) -> &str {
+        match crate::config::hook_gesture(name) {
+            crate::winkey::CTRL => self.text(Text::DoubleCtrl),
+            crate::winkey::ALT => self.text(Text::DoubleAlt),
+            _ => name,
+        }
+    }
 }
 
 macro_rules! catalog {
@@ -58,11 +66,12 @@ catalog! {
     Language => "Language", "语言";
     LanguageDetail => "Switch between English and Simplified Chinese", "在英语和简体中文之间切换";
     Hotkey => "Hotkey", "热键";
-    HotkeyDetail => "Open Heimdall. Tap Win alone or press Ctrl twice", "设置打开 Heimdall 的热键，支持单击 Win 或双击 Ctrl";
-    HotkeyRecord => "Press the new shortcut now. Esc cancels.", "请按下新热键，按 Esc 取消。";
-    HotkeyInUse => "{} is already used by another app. Press Enter to try another.", "{} 已被其他应用占用。按 Enter 可重新设置。";
+    HotkeyDetail => "Open Heimdall with a shortcut, Win alone, or two taps of Alt or Ctrl", "设置打开 Heimdall 的热键，支持单击 Win 或双击 Alt、Ctrl";
+    HotkeyRecord => "Press a shortcut or tap Alt or Ctrl twice. Esc cancels.", "请按下新热键，或快速按两次 Alt 或 Ctrl。按 Esc 取消。";
+    HotkeyRegistrationFailed => "{} couldn't be registered. Press Enter to try another.", "无法注册 {}。按 Enter 可重新设置。";
     HotkeyModifier => "Add Ctrl, Alt, Shift or Win to that key.", "请与 Ctrl、Alt、Shift 或 Win 组合使用。";
     DoubleCtrl => "Double Ctrl", "双击 Ctrl";
+    DoubleAlt => "Double Alt", "双击 Alt";
     Autostart => "Start with Windows", "开机自启";
     AutostartDetail => "Open in the background when you sign in", "登录 Windows 时在后台启动";
     Tray => "Tray icon", "托盘图标";

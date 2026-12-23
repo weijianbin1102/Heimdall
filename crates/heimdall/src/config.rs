@@ -8,8 +8,8 @@ use std::time::SystemTime;
 #[serde(default)]
 pub struct Config {
     pub language: crate::i18n::Locale,
-    /// Global hotkey, e.g. "Alt+Space", "F5", "Ctrl+Shift+K", "Double Ctrl"
-    /// (Ctrl pressed twice), or "Win" to open Heimdall instead of the Start menu.
+    /// Global hotkey, e.g. "Alt+Space", "F5", "Ctrl+Shift+K", "Double Ctrl",
+    /// "Double Alt", or "Win" to open Heimdall instead of the Start menu.
     pub hotkey: String,
     /// Executables (e.g. "chrome.exe") in which the hotkey is released so the
     /// key keeps its normal meaning there.
@@ -102,7 +102,7 @@ const HEADER: &str = "\
 # Heimdall configuration. Saved changes apply the next time Heimdall opens.
 # Most of these can also be changed from Heimdall itself: type `settings`.
 #
-# hotkey       e.g. \"Alt+Space\", \"F5\", \"Ctrl+Shift+K\", \"Double Ctrl\", or \"Win\" to replace the Start menu
+# hotkey       e.g. \"Alt+Space\", \"F5\", \"Double Ctrl\", \"Double Alt\", or \"Win\" to replace the Start menu
 # language     \"en\" | \"zh-CN\"
 # passthrough  apps where the hotkey keeps its normal meaning, e.g. [\"chrome.exe\"]
 # game_mode    release the hotkey while a fullscreen game or video has focus
@@ -181,21 +181,25 @@ pub fn is_win_key(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "win" | "windows" | "super")
 }
 
-/// "Double Ctrl": Ctrl pressed twice in a row.
-pub fn is_double_ctrl(s: &str) -> bool {
-    let s: String = s.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    matches!(s.as_str(), "doublectrl" | "ctrlctrl" | "doublecontrol")
-}
-
-/// The key-hook gestures (`winkey::WIN`, `winkey::CTRL`) a hotkey needs, or 0
-/// for an ordinary shortcut.
+/// The key-hook gesture a hotkey needs, or 0 for an ordinary shortcut.
 pub fn hook_gesture(s: &str) -> u32 {
     if is_win_key(s) {
-        1
-    } else if is_double_ctrl(s) {
-        2
-    } else {
-        0
+        return crate::winkey::WIN;
+    }
+    let normalized: String = s.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    match normalized.as_str() {
+        "doublectrl" | "ctrlctrl" | "doublecontrol" => crate::winkey::CTRL,
+        "doublealt" | "altalt" => crate::winkey::ALT,
+        _ => 0,
+    }
+}
+
+pub fn gesture_name(gesture: u32) -> Option<&'static str> {
+    match gesture {
+        crate::winkey::WIN => Some("Win"),
+        crate::winkey::CTRL => Some("Double Ctrl"),
+        crate::winkey::ALT => Some("Double Alt"),
+        _ => None,
     }
 }
 
@@ -314,6 +318,11 @@ mod tests {
         }
         assert_eq!(hotkey_name(0, 0x4B), None);
         assert_eq!(hotkey_name(0, 0x20), None);
+        for gesture in [crate::winkey::WIN, crate::winkey::CTRL, crate::winkey::ALT] {
+            assert_eq!(hook_gesture(gesture_name(gesture).unwrap()), gesture);
+        }
+        assert_eq!(hook_gesture("Alt+Alt"), crate::winkey::ALT);
+        assert_eq!(hook_gesture("Alt+Space"), 0);
     }
 
     #[test]

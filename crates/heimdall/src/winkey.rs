@@ -4,8 +4,7 @@
 //! in an unassigned key, which is how Windows tells Win+something from a tap,
 //! so the Start menu stays closed while every Win+key shortcut keeps working.
 //!
-//! The same hook also spots Ctrl pressed twice in a row on its own, the other
-//! hotkey a bare modifier can't be registered for. Ctrl is never swallowed.
+//! The same hook also spots two taps of Ctrl or Alt. Those keys pass through.
 //!
 //! The hook lives on its own thread. Windows gives a low-level hook a few
 //! hundred milliseconds to answer and then lets the key through without it,
@@ -14,6 +13,7 @@
 
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -21,49 +21,59 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Posted to the window when a gesture happened: WPARAM is [`WIN`] for a tap
-/// of the Windows key, [`CTRL`] for Ctrl pressed twice.
+/// of the Windows key, [`CTRL`] or [`ALT`] for a double tap.
 pub const WM_APP_WINKEY: u32 = WM_APP + 4;
 
 /// Gestures the hook watches for, as bit flags.
 pub const WIN: u32 = 1;
 pub const CTRL: u32 = 2;
+pub const ALT: u32 = 4;
 
-/// Each Ctrl press must be shorter than this, in milliseconds...
-const CTRL_HOLD: u32 = 300;
+/// Each modifier press must be shorter than this, in milliseconds...
+const TAP_HOLD: u32 = 300;
 /// ...and the second must follow the first within this.
-const CTRL_GAP: u32 = 400;
+const TAP_GAP: u32 = 400;
 
 /// Reserved, unassigned virtual key: what AutoHotkey uses for the same job.
 const MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
-/// Thread id of the hook thread, or 0 when the hook is off.
-static THREAD: AtomicU32 = AtomicU32::new(0);
-/// Which gestures are wanted ([`WIN`], [`CTRL`]).
+static THREAD: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
+/// Which gestures are wanted ([`WIN`], [`CTRL`], [`ALT`]).
 static MODE: AtomicU32 = AtomicU32::new(0);
 static TAP: Mutex<Tap> = Mutex::new(Tap { held: 0, other: false });
-static TWICE: Mutex<Twice> = Mutex::new(Twice { down_at: None, last_up: None });
+static CTRL_TAPS: Mutex<Twice> = Mutex::new(Twice::new(CTRL));
+static ALT_TAPS: Mutex<Twice> = Mutex::new(Twice::new(ALT));
 
 /// Watch for the gestures in `mode` (0 removes the hook). Returns whether the
 /// hook is installed.
 pub fn set(hwnd: HWND, mode: u32) -> bool {
+    let Ok(mut thread) = THREAD.lock() else { return false };
     TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
-    MODE.store(mode, Ordering::Relaxed);
-    let cur = THREAD.load(Ordering::Relaxed);
-    if mode == 0 {
-        if cur != 0 {
-            unsafe { PostThreadMessageW(cur, WM_QUIT, WPARAM(0), LPARAM(0)).ok() };
-            THREAD.store(0, Ordering::Relaxed);
-        }
+    let previous = MODE.swap(mode, Ordering::Relaxed);
+    let reset = || {
         if let Ok(mut t) = TAP.lock() {
             *t = Tap::default();
         }
-        if let Ok(mut t) = TWICE.lock() {
-            *t = Twice::default();
+        for (gesture, taps) in [(CTRL, &CTRL_TAPS), (ALT, &ALT_TAPS)] {
+            if let Ok(mut t) = taps.lock() {
+                *t = Twice::new(gesture);
+            }
         }
+    };
+    if mode == 0 {
+        if let Some((id, handle)) = thread.take() {
+            if unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+                handle.join().ok();
+            }
+        }
+        reset();
         return false;
     }
-    if cur != 0 {
+    if previous != mode {
+        reset();
+    }
+    if thread.is_some() {
         return true;
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -77,17 +87,22 @@ pub fn set(hwnd: HWND, mode: u32) -> bool {
                 return;
             }
         };
-        tx.send(GetCurrentThreadId()).ok();
         // Low-level hooks are called from this thread's message loop.
         let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        tx.send(GetCurrentThreadId()).ok();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             DispatchMessageW(&msg);
         }
         UnhookWindowsHookEx(hook).ok();
     });
-    let id = spawned.ok().and_then(|_| rx.recv().ok()).unwrap_or(0);
-    THREAD.store(id, Ordering::Relaxed);
-    id != 0
+    if let (Ok(handle), Ok(id)) = (spawned, rx.recv()) {
+        if id != 0 {
+            *thread = Some((id, handle));
+            return true;
+        }
+    }
+    false
 }
 
 /// What the hook does with a physical key event.
@@ -135,40 +150,55 @@ impl Tap {
     }
 }
 
-/// Tracks Ctrl pressed twice on its own. Times are the hook's millisecond
-/// timestamps.
-#[derive(Default)]
+fn modifier(vk: u32) -> u32 {
+    match vk {
+        0x11 | 0xA2 | 0xA3 => CTRL,
+        0x12 | 0xA4 | 0xA5 => ALT,
+        _ => 0,
+    }
+}
+
+/// Tracks two presses of one modifier. Times are the hook's millisecond timestamps.
 struct Twice {
-    /// When the Ctrl being held went down, if it's a fresh press.
-    down_at: Option<u32>,
-    /// When the last short, clean press of Ctrl ended.
+    gesture: u32,
+    /// The physical key being held and when it went down.
+    down_at: Option<(u32, u32)>,
+    /// When the last short, clean press ended.
     last_up: Option<u32>,
 }
 
 impl Twice {
+    const fn new(gesture: u32) -> Self {
+        Self { gesture, down_at: None, last_up: None }
+    }
+
     /// Returns true on the key-up that completes the second press.
     fn key(&mut self, vk: u32, down: bool, was_down: bool, time: u32) -> bool {
-        let ctrl = matches!(vk, 0x11 | 0xA2 | 0xA3);
-        if !ctrl {
+        if modifier(vk) != self.gesture {
             // Any other key (Ctrl+C, typing) breaks the sequence.
             if down {
-                *self = Twice::default();
+                *self = Self::new(self.gesture);
             }
             return false;
         }
         if down {
             if !was_down {
-                self.down_at = Some(time);
+                if self.down_at.is_some_and(|(held, _)| held != vk) {
+                    // Overlapping left and right presses are not individual taps.
+                    *self = Self::new(self.gesture);
+                } else {
+                    self.down_at = Some((vk, time));
+                }
             }
             return false;
         }
-        let Some(at) = self.down_at.take() else { return false };
-        if time.wrapping_sub(at) > CTRL_HOLD {
+        let Some((held, at)) = self.down_at.take() else { return false };
+        if held != vk || time.wrapping_sub(at) > TAP_HOLD {
             // Held down: used with the mouse or just resting on it.
             self.last_up = None;
             return false;
         }
-        if self.last_up.is_some_and(|up| at.wrapping_sub(up) <= CTRL_GAP) {
+        if self.last_up.is_some_and(|up| at.wrapping_sub(up) <= TAP_GAP) {
             self.last_up = None;
             return true;
         }
@@ -187,8 +217,22 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let was_down = GetAsyncKeyState(k.vkCode as i32) as u16 & 0x8000 != 0;
             let mode = MODE.load(Ordering::Relaxed);
             let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
-            if mode & CTRL != 0 && TWICE.lock().is_ok_and(|mut t| t.key(k.vkCode, down, was_down, k.time)) {
-                PostMessageW(Some(target), WM_APP_WINKEY, WPARAM(CTRL as usize), LPARAM(0)).ok();
+            for (gesture, taps, other, sides) in [
+                (CTRL, &CTRL_TAPS, VK_MENU, [VK_LCONTROL, VK_RCONTROL]),
+                (ALT, &ALT_TAPS, VK_CONTROL, [VK_LMENU, VK_RMENU]),
+            ] {
+                if mode & gesture == 0 {
+                    continue;
+                }
+                // A modifier held before our tap (including AltGr's Ctrl) makes it a chord.
+                let chord = down && modifier(k.vkCode) == gesture
+                    && [other, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter()
+                        .chain(sides.into_iter().filter(|vk| u32::from(vk.0) != k.vkCode))
+                        .any(|vk| GetAsyncKeyState(vk.0 as i32) < 0);
+                let key = if chord { 0 } else { k.vkCode };
+                if taps.lock().is_ok_and(|mut t| t.key(key, down, was_down, k.time)) {
+                    PostMessageW(Some(target), WM_APP_WINKEY, WPARAM(gesture as usize), LPARAM(0)).ok();
+                }
             }
             let act = if mode & WIN != 0 { TAP.lock().map(|mut t| t.key(k.vkCode, down, was_down)).unwrap_or(Act::Pass) } else { Act::Pass };
             if act == Act::Tapped {
@@ -265,7 +309,7 @@ mod tests {
 
     #[test]
     fn ctrl_twice_fires() {
-        let mut t = Twice::default();
+        let mut t = Twice::new(CTRL);
         assert!(!tap(&mut t, CTRL_L, 1000, 80));
         assert!(tap(&mut t, CTRL_L, 1250, 80));
         // A third press starts a new pair.
@@ -274,17 +318,17 @@ mod tests {
 
     #[test]
     fn either_ctrl_counts() {
-        let mut t = Twice::default();
+        let mut t = Twice::new(CTRL);
         tap(&mut t, CTRL_L, 0, 50);
         assert!(tap(&mut t, CTRL_R, 200, 50));
     }
 
     #[test]
     fn ctrl_too_slow_or_held() {
-        let mut t = Twice::default();
+        let mut t = Twice::new(CTRL);
         tap(&mut t, CTRL_L, 0, 80);
         assert!(!tap(&mut t, CTRL_L, 900, 80));
-        let mut t = Twice::default();
+        let mut t = Twice::new(CTRL);
         tap(&mut t, CTRL_L, 0, 600);
         assert!(!tap(&mut t, CTRL_L, 700, 80));
     }
@@ -292,7 +336,7 @@ mod tests {
     #[test]
     fn ctrl_shortcut_breaks_it() {
         // Ctrl, then Ctrl+C: the second press is a shortcut.
-        let mut t = Twice::default();
+        let mut t = Twice::new(CTRL);
         tap(&mut t, CTRL_L, 0, 80);
         t.key(CTRL_L, true, false, 200);
         t.key(0x43, true, false, 230);
@@ -302,11 +346,35 @@ mod tests {
 
     #[test]
     fn ctrl_auto_repeat_keeps_the_press() {
-        let mut t = Twice::default();
+        let mut t = Twice::new(CTRL);
         tap(&mut t, CTRL_L, 0, 80);
         t.key(CTRL_L, true, false, 200);
         t.key(CTRL_L, true, true, 230);
         assert!(t.key(CTRL_L, false, true, 260));
+    }
+
+    #[test]
+    fn alt_twice_fires_with_either_alt_key() {
+        let mut t = Twice::new(ALT);
+        assert!(!tap(&mut t, VK_LMENU.0.into(), 0, 80));
+        assert!(tap(&mut t, VK_RMENU.0.into(), 200, 50));
+    }
+
+    #[test]
+    fn alt_tab_and_overlapping_alt_keys_break_the_sequence() {
+        let mut t = Twice::new(ALT);
+        let left = VK_LMENU.0.into();
+        let right = VK_RMENU.0.into();
+        tap(&mut t, left, 0, 50);
+        t.key(left, true, false, 100);
+        t.key(VK_TAB.0.into(), true, false, 120);
+        assert!(!t.key(left, false, true, 150));
+        assert!(!tap(&mut t, left, 200, 50));
+        t.key(left, true, false, 300);
+        t.key(right, true, false, 320);
+        assert!(!t.key(left, false, true, 350));
+        assert!(!t.key(right, false, true, 370));
+        assert!(!tap(&mut t, left, 400, 50));
     }
 
     #[test]
